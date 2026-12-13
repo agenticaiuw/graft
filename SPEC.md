@@ -7,7 +7,7 @@ Graft is an agent-native Copy-on-Write (CoW) version control and atomic staging 
 - **Zero disk duplication**: Parallel agent workspaces share underlying physical blocks or untouched base trees rather than duplicating repositories per agent.
 - **Always-coherent `main`**: No agent mutates `main` directly. Every delta passes deterministic verification checks against the exact `main` commit it lands on.
 - **Automatic history & instant rollback**: Every state mutation records an immutable operation + view snapshot (Jujutsu `op log` model); rollback is non-destructive and O(delta).
-- **100% Git-compatible underneath**: All snapshots and landed commits are standard Git objects (`refs/graft/ws/<id>` and `refs/heads/<target>`). GitHub, CI, `git log`, and `git push` keep working unchanged.
+- **100% Git-compatible underneath**: All snapshots, landed commits, and `SessionTrace` provenance objects are standard Git objects (`refs/graft/ws/<id>`, `refs/heads/<target>`, `refs/graft/traces`, `refs/graft/trace-links`). GitHub, CI, `git log`, `git fsck`, and `git push` keep working unchanged.
 - **Minimal surface**: Small dependency footprint (`std`, `libc`, `serde`, `serde_json`), clean Rust library crate (`graft::Graft`) and `--json` CLI so orchestrators like Hive plug directly in.
 
 ## 2. Storage Layout
@@ -97,5 +97,14 @@ Because checks re-run on the auto-rebased tree whenever `main` advances, the gat
 
 ## 6. Library & CLI Interface (Hive Integration)
 
-- **Rust library (`graft`)**: `Graft::init`, `Graft::open`, `spawn`, `list`, `status`, `diff`, `snapshot`, `rebase`, `submit`, `oplog`, `undo`, `undo_workspace`, `restore`, `drop_workspace`, `cow_stats`, plus direct AgentFS delta I/O (`write_delta_file`, `read_delta_file`, `delete_delta_file`).
+- **Library (`graft`)**: `Graft::init`, `Graft::open`, `spawn`, `list`, `status`, `diff`, `snapshot`, `snapshot_with_opts`, `rebase`, `submit`, `commit`, `push`, `verify_traces`, `blame_why`, `trace_show`, `trace_backfill`, `install_hooks`, `oplog`, `undo`, `undo_workspace`, `restore`, `drop_workspace`, `cow_stats`, plus direct AgentFS delta I/O (`write_file`, `read_file`, `delete_file`).
 - **CLI (`graft`)**: Mirrors the library 1:1 with `--json` output on every subcommand for zero-friction shell/MCP integration in Hive and other agent harnesses.
+
+## 7. Content-Addressed `SessionTrace` Provenance
+
+See [docs/session-traces.md](docs/session-traces.md) for the full `graft.session_trace/v1` specification.
+
+- **Immutable object model**: Scrubbed `SessionTrace` JSON is stored as a Git blob (`trace_id = Hash`) anchored in `refs/graft/traces` (`<id[..2]>/<id>.json`) and linked via commit trailer `Graft-Trace: <trace_id>` (or `Graft-Origin: human` for `--human` commits) and `Op.trace_id`.
+- **Attribution + scrubbing**: Always preserves `author_name`, `author_handle`, `harness`, `model`, and `timestamp` while deterministically redacting API keys/tokens, Bearer headers, PEM keys, `.env` secrets, passwords/cards, personal emails/phones, and `/Users/<name>/` home prefixes before storage or push.
+- **Mechanical gate & auto-adapters**: `submit`, `commit`, and `push` require a valid `trace_id` on agent commits (unless `--human`) and auto-ingest Antigravity (`transcript.jsonl`), Claude Code (`~/.claude/projects/*.jsonl`), and Codex (`~/.codex/sessions/**/*.jsonl`) at snapshot/commit time.
+- **Query & backfill**: `graft blame --why <file>:<line>` resolves author, prompt, cited `[R<id>]` rules, verification outcome, and trace link; `graft trace backfill` links pre-trace commits via `refs/graft/trace-links` without rewriting commit SHAs (`trace_cutoff_oid` isolates legacy history).

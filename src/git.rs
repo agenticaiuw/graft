@@ -180,6 +180,27 @@ pub fn checkout_paths_to(
     Ok(())
 }
 
+/// Write a POSIX workspace directory into a Git tree object using a private `GIT_INDEX_FILE`.
+pub fn write_worktree_tree(
+    work_tree: &Path,
+    gdir: &Path,
+    index_file: &Path,
+) -> Result<String, String> {
+    if let Some(p) = index_file.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let envs = [
+        ("GIT_DIR", gdir),
+        ("GIT_WORK_TREE", work_tree),
+        ("GIT_INDEX_FILE", index_file),
+    ];
+    let _ = fs::remove_file(index_file);
+    git_ok(work_tree, &["add", "-A"], &envs)?;
+    let tree_oid = git_ok(work_tree, &["write-tree"], &envs)?;
+    let _ = fs::remove_file(index_file);
+    Ok(tree_oid)
+}
+
 /// Snapshot a POSIX workspace directory into a real Git tree + commit using a private `GIT_INDEX_FILE`.
 /// Returns `(tree_oid, commit_oid)`. If the tree matches `parent_oid`, returns `(parent_tree, parent_oid)`.
 pub fn snapshot_worktree(
@@ -191,19 +212,7 @@ pub fn snapshot_worktree(
     message: &str,
     actor: &str,
 ) -> Result<(String, String), String> {
-    if let Some(p) = index_file.parent() {
-        let _ = fs::create_dir_all(p);
-    }
-    let envs = [
-        ("GIT_DIR", gdir),
-        ("GIT_WORK_TREE", work_tree),
-        ("GIT_INDEX_FILE", index_file),
-    ];
-    // Rebuild cleanly from working tree respecting .gitignore and deletions.
-    // Run with cwd = work_tree so `git add -A` resolves paths relative to the workspace.
-    let _ = fs::remove_file(index_file);
-    git_ok(work_tree, &["add", "-A"], &envs)?;
-    let tree_oid = git_ok(work_tree, &["write-tree"], &envs)?;
+    let tree_oid = write_worktree_tree(work_tree, gdir, index_file)?;
     let parent_tree = tree_of(repo, parent_oid)?;
     if tree_oid == parent_tree {
         return Ok((tree_oid, parent_oid.to_string()));
@@ -212,20 +221,16 @@ pub fn snapshot_worktree(
     Ok((tree_oid, commit_oid))
 }
 
-/// Snapshot an AgentFS-style `Delta` workspace (`files/` + `whiteouts.json`) directly into a Git tree + commit
+/// Write an AgentFS-style `Delta` workspace (`files/` + `whiteouts.json`) directly into a Git tree object
 /// in O(delta) without materializing untouched files on disk.
-#[allow(clippy::too_many_arguments)]
-pub fn snapshot_delta(
+pub fn write_delta_tree(
     repo: &Path,
     gdir: &Path,
     base_oid: &str,
     delta_files_dir: &Path,
     whiteouts: &BTreeSet<String>,
     index_file: &Path,
-    parent_oid: &str,
-    message: &str,
-    actor: &str,
-) -> Result<(String, String), String> {
+) -> Result<String, String> {
     if let Some(p) = index_file.parent() {
         let _ = fs::create_dir_all(p);
     }
@@ -271,6 +276,24 @@ pub fn snapshot_delta(
 
     let tree_oid = git_ok(repo, &["write-tree"], &envs)?;
     let _ = fs::remove_file(index_file);
+    Ok(tree_oid)
+}
+
+/// Snapshot an AgentFS-style `Delta` workspace (`files/` + `whiteouts.json`) directly into a Git tree + commit
+/// in O(delta) without materializing untouched files on disk.
+#[allow(clippy::too_many_arguments)]
+pub fn snapshot_delta(
+    repo: &Path,
+    gdir: &Path,
+    base_oid: &str,
+    delta_files_dir: &Path,
+    whiteouts: &BTreeSet<String>,
+    index_file: &Path,
+    parent_oid: &str,
+    message: &str,
+    actor: &str,
+) -> Result<(String, String), String> {
+    let tree_oid = write_delta_tree(repo, gdir, base_oid, delta_files_dir, whiteouts, index_file)?;
     let parent_tree = tree_of(repo, parent_oid)?;
     if tree_oid == parent_tree {
         return Ok((tree_oid, parent_oid.to_string()));
@@ -279,7 +302,7 @@ pub fn snapshot_delta(
     Ok((tree_oid, commit_oid))
 }
 
-fn hash_bytes_object(repo: &Path, gdir: &Path, bytes: &[u8]) -> Result<String, String> {
+pub fn hash_bytes_object(repo: &Path, gdir: &Path, bytes: &[u8]) -> Result<String, String> {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = Command::new("git")
@@ -478,4 +501,266 @@ pub fn ensure_git_exclude(gdir: &Path) -> Result<(), String> {
     }
     next.push_str(".graft/\n");
     fs::write(&exclude, next).map_err(|e| format!("write .git/info/exclude: {e}"))
+}
+
+#[derive(Debug, Clone)]
+pub struct CommitMeta {
+    pub oid: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub ts_secs: u64,
+    pub parents: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct BlameLineInfo {
+    pub commit_oid: String,
+    pub orig_line: usize,
+    pub final_line: usize,
+    pub author_name: String,
+    pub author_mail: String,
+    pub author_time: u64,
+    pub summary: String,
+    pub code: String,
+}
+
+pub fn git_config_get(repo: &Path, key: &str) -> Option<String> {
+    git_ok(repo, &["config", "--get", key], &[])
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+pub fn cat_file_blob(repo: &Path, gdir: &Path, oid: &str) -> Result<Vec<u8>, String> {
+    let out = git_raw(repo, &["cat-file", "blob", oid], &[("GIT_DIR", gdir)])?;
+    if !out.status.success() {
+        return Err(format!(
+            "git cat-file blob {oid} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out.stdout)
+}
+
+pub fn commit_meta(repo: &Path, gdir: &Path, rev: &str) -> Result<CommitMeta, String> {
+    let out = git_raw(
+        repo,
+        &["log", "-1", "--format=%H%x00%an%x00%ae%x00%ct%x00%P%x00%B", rev],
+        &[("GIT_DIR", gdir)],
+    )?;
+    if !out.status.success() {
+        return Err(format!(
+            "git log {rev} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut parts = raw.splitn(6, '\0');
+    let oid = parts.next().unwrap_or("").trim().to_string();
+    let author_name = parts.next().unwrap_or("").to_string();
+    let author_email = parts.next().unwrap_or("").to_string();
+    let ts_secs = parts.next().unwrap_or("0").trim().parse::<u64>().unwrap_or(0);
+    let parents: Vec<String> = parts
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    let message = parts.next().unwrap_or("").trim_end_matches('\n').to_string();
+    if oid.is_empty() {
+        return Err(format!("commit `{rev}` not found"));
+    }
+    Ok(CommitMeta {
+        oid,
+        author_name,
+        author_email,
+        ts_secs,
+        parents,
+        message,
+    })
+}
+
+pub fn commit_touched_files(repo: &Path, gdir: &Path, rev: &str) -> Result<Vec<String>, String> {
+    let out = git_raw(
+        repo,
+        &["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "-z", rev],
+        &[("GIT_DIR", gdir)],
+    )?;
+    if !out.status.success() {
+        return Err(format!(
+            "git diff-tree {rev} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(out
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect())
+}
+
+pub fn list_commits_range(
+    repo: &Path,
+    gdir: &Path,
+    range: &str,
+    limit: Option<usize>,
+) -> Result<Vec<String>, String> {
+    let mut args = vec!["rev-list".to_string()];
+    if let Some(n) = limit {
+        args.push("-n".to_string());
+        args.push(n.to_string());
+    }
+    args.push(range.to_string());
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = git_ok(repo, &arg_refs, &[("GIT_DIR", gdir)])?;
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+pub fn is_ancestor(repo: &Path, gdir: &Path, ancestor: &str, descendant: &str) -> bool {
+    git_raw(
+        repo,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+        &[("GIT_DIR", gdir)],
+    )
+    .map(|o| o.status.success())
+    .unwrap_or(false)
+}
+
+pub fn blame_line(repo: &Path, gdir: &Path, file: &str, line: usize) -> Result<BlameLineInfo, String> {
+    let range = format!("{line},{line}");
+    let out = git_raw(
+        repo,
+        &["blame", "-L", &range, "--porcelain", "--", file],
+        &[("GIT_DIR", gdir), ("GIT_WORK_TREE", repo)],
+    )?;
+    if !out.status.success() {
+        return Err(format!(
+            "git blame {file}:{line} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let header = lines.next().ok_or("empty git blame output")?;
+    let mut hparts = header.split_whitespace();
+    let commit_oid = hparts.next().ok_or("missing commit oid in blame")?.to_string();
+    let orig_line = hparts.next().and_then(|s| s.parse().ok()).unwrap_or(line);
+    let final_line = hparts.next().and_then(|s| s.parse().ok()).unwrap_or(line);
+
+    let mut author_name = String::new();
+    let mut author_mail = String::new();
+    let mut author_time = 0u64;
+    let mut summary = String::new();
+    let mut code = String::new();
+
+    for l in lines {
+        if let Some(rest) = l.strip_prefix('\t') {
+            code = rest.to_string();
+        } else if let Some(v) = l.strip_prefix("author ") {
+            author_name = v.to_string();
+        } else if let Some(v) = l.strip_prefix("author-mail ") {
+            author_mail = v.trim_matches(['<', '>']).to_string();
+        } else if let Some(v) = l.strip_prefix("author-time ") {
+            author_time = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = l.strip_prefix("summary ") {
+            summary = v.to_string();
+        }
+    }
+
+    Ok(BlameLineInfo {
+        commit_oid,
+        orig_line,
+        final_line,
+        author_name,
+        author_mail,
+        author_time,
+        summary,
+        code,
+    })
+}
+
+/// Read an object blob stored at `entry_path` inside a dedicated tree ref (e.g. `refs/graft/traces`).
+pub fn read_ref_tree_blob(
+    repo: &Path,
+    gdir: &Path,
+    ref_name: &str,
+    entry_path: &str,
+) -> Option<Vec<u8>> {
+    let spec = format!("{ref_name}:{entry_path}");
+    let out = git_raw(repo, &["cat-file", "blob", &spec], &[("GIT_DIR", gdir)]).ok()?;
+    if out.status.success() {
+        Some(out.stdout)
+    } else {
+        None
+    }
+}
+
+/// Atomically insert or update `entry_path` -> `blob_oid` inside a Git ref's tree commit
+/// (`refs/graft/traces`, `refs/graft/trace-links`) using an isolated temporary index.
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_ref_tree_blob(
+    repo: &Path,
+    gdir: &Path,
+    ref_name: &str,
+    entry_path: &str,
+    blob_oid: &str,
+    commit_msg: &str,
+    index_file: &Path,
+) -> Result<String, String> {
+    if let Some(p) = index_file.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let _ = fs::remove_file(index_file);
+    let envs = [("GIT_DIR", gdir), ("GIT_INDEX_FILE", index_file)];
+
+    let parent_oid = git_ok(repo, &["rev-parse", "--verify", ref_name], &[("GIT_DIR", gdir)]).ok();
+    if let Some(ref p) = parent_oid {
+        git_ok(repo, &["read-tree", p], &envs)?;
+    }
+
+    let cacheinfo = format!("100644,{blob_oid},{entry_path}");
+    git_ok(
+        repo,
+        &["update-index", "--add", "--cacheinfo", &cacheinfo],
+        &envs,
+    )?;
+    let tree_oid = git_ok(repo, &["write-tree"], &envs)?;
+    let _ = fs::remove_file(index_file);
+
+    let mut args = vec!["commit-tree", &tree_oid];
+    if let Some(ref p) = parent_oid {
+        args.push("-p");
+        args.push(p);
+    }
+    args.push("-m");
+    args.push(commit_msg);
+
+    let new_commit = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_DIR", gdir)
+        .env("GIT_AUTHOR_NAME", "graft-trace")
+        .env("GIT_AUTHOR_EMAIL", "trace@graft.local")
+        .env("GIT_COMMITTER_NAME", "graft-trace")
+        .env("GIT_COMMITTER_EMAIL", "trace@graft.local")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("spawn commit-tree: {e}"))?;
+    if !new_commit.status.success() {
+        return Err(format!(
+            "git commit-tree failed: {}",
+            String::from_utf8_lossy(&new_commit.stderr).trim()
+        ));
+    }
+    let new_oid = String::from_utf8_lossy(&new_commit.stdout).trim().to_string();
+    match parent_oid {
+        Some(old) => update_ref_cas(repo, gdir, ref_name, &new_oid, &old)?,
+        None => update_ref_force(repo, gdir, ref_name, &new_oid)?,
+    }
+    Ok(new_oid)
 }

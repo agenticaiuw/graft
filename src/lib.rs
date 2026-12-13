@@ -6,9 +6,15 @@
 
 pub mod cow;
 pub mod git;
+pub mod trace;
 
 pub use cow::{Backend, CloneReport, CowStats};
 pub use git::Delta;
+pub use trace::{
+    BackfillMatch, BackfillReport, BlameWhy, Contributor, HarnessKind, RedactionStats,
+    SessionTrace, StoredTrace, TraceResolveOpts, TraceStep, TraceVerifyEntry, TraceVerifyReport,
+    VerificationCheck, VerificationOutcome, VerificationRecord,
+};
 
 use cow::{atomic_write, FileLock};
 use serde::{Deserialize, Serialize};
@@ -22,11 +28,19 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static TX_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub branch: String,
     pub default_backend: Backend,
     pub default_checks: Vec<String>,
+    #[serde(default = "default_true")]
+    pub require_trace: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_cutoff_oid: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +61,8 @@ pub struct Workspace {
     pub status: WorkspaceStatus,
     pub created_ms: u64,
     pub updated_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -76,6 +92,7 @@ pub enum OpKind {
     Snapshot,
     Rebase,
     Land,
+    Commit,
     Reject,
     Rollback,
     Drop,
@@ -94,6 +111,8 @@ pub struct Op {
     pub workspace: Option<String>,
     pub ws_before: Option<String>,
     pub ws_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
     pub view: View,
 }
 
@@ -115,6 +134,18 @@ pub struct CheckOutput {
     pub duration_ms: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SnapshotOpts {
+    pub message: Option<String>,
+    pub human: bool,
+    pub trace_id: Option<String>,
+    pub transcript: Option<PathBuf>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+    pub require_trace: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SubmitOpts {
     pub message: String,
@@ -122,6 +153,12 @@ pub struct SubmitOpts {
     pub checks: Vec<String>,
     pub keep_workspace: bool,
     pub max_attempts: usize,
+    pub human: bool,
+    pub trace_id: Option<String>,
+    pub transcript: Option<PathBuf>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub prompt: Option<String>,
 }
 
 impl SubmitOpts {
@@ -132,6 +169,12 @@ impl SubmitOpts {
             checks: Vec::new(),
             keep_workspace: false,
             max_attempts: 8,
+            human: false,
+            trace_id: None,
+            transcript: None,
+            harness: None,
+            model: None,
+            prompt: None,
         }
     }
 
@@ -154,6 +197,65 @@ impl SubmitOpts {
         self.keep_workspace = keep;
         self
     }
+
+    pub fn human(mut self, human: bool) -> Self {
+        self.human = human;
+        self
+    }
+
+    pub fn trace_id(mut self, trace_id: impl Into<String>) -> Self {
+        self.trace_id = Some(trace_id.into());
+        self
+    }
+
+    pub fn transcript(mut self, path: impl AsRef<Path>) -> Self {
+        self.transcript = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    pub fn harness(mut self, harness: impl Into<String>) -> Self {
+        self.harness = Some(harness.into());
+        self
+    }
+
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
+    }
+
+    pub fn prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.prompt = Some(prompt.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CommitOpts {
+    pub message: String,
+    pub stage_all: bool,
+    pub human: bool,
+    pub trace_id: Option<String>,
+    pub transcript: Option<PathBuf>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommitResult {
+    pub commit: String,
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+    pub touched_files: Vec<String>,
+    pub op_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PushResult {
+    pub remote: String,
+    pub pushed_refs: Vec<String>,
+    pub verification: TraceVerifyReport,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +268,8 @@ pub enum SubmitResult {
         delta: Delta,
         checks: Vec<CheckOutput>,
         op_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_id: Option<String>,
     },
     NoChanges {
         main: String,
@@ -181,6 +285,10 @@ pub enum SubmitResult {
         failed: CheckOutput,
         rebased: bool,
         main: String,
+        op_id: String,
+    },
+    TraceRequired {
+        reason: String,
         op_id: String,
     },
 }
@@ -259,6 +367,8 @@ impl Graft {
                 branch: resolved_branch,
                 default_backend: backend,
                 default_checks,
+                require_trace: true,
+                trace_cutoff_oid: Some(main_oid.clone()),
             }
         };
         let cfg_bytes =
@@ -364,6 +474,7 @@ impl Graft {
             status: WorkspaceStatus::Active,
             created_ms: now,
             updated_ms: now,
+            last_trace_id: None,
         };
         state.workspaces.insert(id.to_string(), ws.clone());
         self.save_state(&state)?;
@@ -495,50 +606,120 @@ impl Graft {
     // -----------------------------------------------------------------------
 
     /// Snapshot workspace working files into a real Git commit (`refs/graft/ws/<id>`).
-    /// Returns `(updated_workspace, changed)`.
+    /// Automatically ingests an active harness transcript into a content-addressed `SessionTrace`
+    /// when discoverable. Returns `(updated_workspace, changed)`.
     pub fn snapshot(&self, ws_id: &str, message: Option<&str>) -> Result<(Workspace, bool), String> {
+        self.snapshot_with_opts(
+            ws_id,
+            SnapshotOpts {
+                message: message.map(str::to_string),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Snapshot workspace with explicit trace / `--human` / transcript options.
+    pub fn snapshot_with_opts(
+        &self,
+        ws_id: &str,
+        opts: SnapshotOpts,
+    ) -> Result<(Workspace, bool), String> {
         let ws = self.get_workspace(ws_id)?;
         let index_file = self.ws_index(ws_id);
-        let msg = message.unwrap_or("graft: auto-snapshot");
+        let base_msg = opts
+            .message
+            .clone()
+            .unwrap_or_else(|| "graft: auto-snapshot".to_string());
 
-        let (_tree_oid, new_oid) = match ws.backend {
+        let tree_oid = match ws.backend {
             Backend::Delta => {
                 let whiteouts = cow::load_whiteouts(&ws.path);
-                git::snapshot_delta(
+                git::write_delta_tree(
                     &self.repo,
                     &self.git_dir,
                     &ws.base_oid,
                     &ws.path.join("files"),
                     &whiteouts,
                     &index_file,
-                    &ws.head_oid,
-                    msg,
-                    ws_id,
                 )?
             }
-            _ => git::snapshot_worktree(
-                &self.repo,
-                &self.git_dir,
-                &ws.path,
-                &index_file,
-                &ws.head_oid,
-                msg,
-                ws_id,
-            )?,
+            _ => git::write_worktree_tree(&ws.path, &self.git_dir, &index_file)?,
         };
 
-        if new_oid == ws.head_oid {
+        let parent_tree = git::tree_of(&self.repo, &ws.head_oid)?;
+        if tree_oid == parent_tree {
             return Ok((ws, false));
+        }
+
+        let resolve_opts = TraceResolveOpts {
+            human: opts.human,
+            trace_id: opts.trace_id.clone(),
+            transcript: opts.transcript.clone(),
+            harness: opts.harness.clone(),
+            model: opts.model.clone(),
+            prompt: opts.prompt.clone(),
+            workspace_id: Some(ws_id.to_string()),
+            base_commit: Some(ws.base_oid.clone()),
+            target_branch: Some(self.config.branch.clone()),
+            summary: Some(base_msg.clone()),
+        };
+        let mut provenance = trace::resolve_provenance(&self.repo, Some(&ws.path), &resolve_opts)?;
+        if opts.require_trace && !opts.human && provenance.is_none() {
+            return Err(
+                "snapshot requires a valid SessionTrace (run inside a supported harness, pass --transcript <path> / --trace <id>, or pass --human)"
+                    .to_string(),
+            );
         }
 
         let _lock = FileLock::acquire(&self.lock_path()).map_err(|e| format!("lock: {e}"))?;
         let mut state = self.load_state()?;
+
+        let delta = git::diff_delta(&self.repo, &self.git_dir, &ws.base_oid, &tree_oid)?;
+        let (final_msg, stored_trace_id) = match provenance.take() {
+            Some(trace::ResolvedProvenance::Human) => (
+                trace::format_commit_message_with_provenance(&base_msg, true, None),
+                None,
+            ),
+            Some(trace::ResolvedProvenance::ExistingTraceId(tid)) => {
+                let stored = trace::load_and_verify_trace(&self.repo, &self.git_dir, &tid)?;
+                (
+                    trace::format_commit_message_with_provenance(&base_msg, false, Some(&stored)),
+                    Some(stored.trace_id),
+                )
+            }
+            Some(trace::ResolvedProvenance::DraftTrace(mut tr)) => {
+                let mut touched = delta.changed_paths();
+                touched.extend(delta.deleted.clone());
+                if !touched.is_empty() {
+                    tr.touched_files = touched;
+                }
+                let stored = trace::store_trace(&self.repo, &self.git_dir, &self.graft_dir, &mut tr)?;
+                let msg =
+                    trace::format_commit_message_with_provenance(&base_msg, false, Some(&stored));
+                (msg, Some(stored.trace_id))
+            }
+            None => (base_msg.clone(), None),
+        };
+
+        let actor = if opts.human { "user" } else { ws_id };
+        let new_oid = git::commit_tree(
+            &self.repo,
+            &self.git_dir,
+            &tree_oid,
+            &ws.head_oid,
+            &final_msg,
+            actor,
+        )?;
+
         let entry = state
             .workspaces
             .get_mut(ws_id)
             .ok_or_else(|| format!("workspace `{ws_id}` not found"))?;
         let old_head = entry.head_oid.clone();
         entry.head_oid = new_oid.clone();
+        if stored_trace_id.is_some() {
+            entry.last_trace_id = stored_trace_id.clone();
+        }
         entry.updated_ms = now_ms();
         let updated = entry.clone();
 
@@ -546,8 +727,8 @@ impl Graft {
         self.save_state(&state)?;
 
         let main_oid = self.main_oid()?;
-        self.append_op(
-            ws_id,
+        self.append_op_traced(
+            actor,
             OpKind::Snapshot,
             format!("Snapshot `{ws_id}` -> {}", short_oid(&new_oid)),
             &main_oid,
@@ -555,6 +736,7 @@ impl Graft {
             Some(ws_id),
             Some(&old_head),
             Some(&new_oid),
+            stored_trace_id.as_deref(),
             &state,
         )?;
 
@@ -672,14 +854,81 @@ impl Graft {
     // -----------------------------------------------------------------------
 
     /// Submit a workspace delta through the atomic coherent staging gate:
-    /// auto-snapshots, auto-rebases onto latest `main`, verifies deterministic checks
+    /// auto-snapshots, enforces `SessionTrace` provenance (or `--human`),
+    /// auto-rebases onto latest `main`, verifies deterministic checks
     /// in an isolated CoW staging sandbox, and atomically lands via CAS onto `main`.
     pub fn submit(&self, ws_id: &str, opts: SubmitOpts) -> Result<SubmitResult, String> {
-        let (ws, _) = self.snapshot(ws_id, Some(&opts.message))?;
+        let (ws, _) = self.snapshot_with_opts(
+            ws_id,
+            SnapshotOpts {
+                message: Some(opts.message.clone()),
+                human: opts.human,
+                trace_id: opts.trace_id.clone(),
+                transcript: opts.transcript.clone(),
+                harness: opts.harness.clone(),
+                model: opts.model.clone(),
+                prompt: opts.prompt.clone(),
+                require_trace: false,
+            },
+        )?;
         let raw_delta = git::diff_delta(&self.repo, &self.git_dir, &ws.base_oid, &ws.head_oid)?;
         if raw_delta.is_empty() {
             return Ok(SubmitResult::NoChanges {
                 main: self.main_oid()?,
+            });
+        }
+
+        let actor = if opts.human {
+            opts.actor.clone().unwrap_or_else(|| "user".to_string())
+        } else {
+            opts.actor.clone().unwrap_or_else(|| ws_id.to_string())
+        };
+
+        // Mechanical enforcement: agent commits require a valid `SessionTrace` (unless `--human`).
+        let mut provenance = trace::resolve_provenance(
+            &self.repo,
+            Some(&ws.path),
+            &TraceResolveOpts {
+                human: opts.human,
+                trace_id: opts.trace_id.clone(),
+                transcript: opts.transcript.clone(),
+                harness: opts.harness.clone(),
+                model: opts.model.clone(),
+                prompt: opts.prompt.clone(),
+                workspace_id: Some(ws_id.to_string()),
+                base_commit: Some(ws.base_oid.clone()),
+                target_branch: Some(self.config.branch.clone()),
+                summary: Some(opts.message.clone()),
+            },
+        )?;
+        if provenance.is_none() {
+            if let Some(ref tid) = ws.last_trace_id {
+                if trace::load_and_verify_trace(&self.repo, &self.git_dir, tid).is_ok() {
+                    provenance = Some(trace::ResolvedProvenance::ExistingTraceId(tid.clone()));
+                }
+            }
+        }
+        if self.config.require_trace && !opts.human && provenance.is_none() {
+            let reason = format!(
+                "commit gate rejected `{ws_id}`: missing SessionTrace (`trace_id`). Run inside Antigravity/Claude Code/Codex, pass --transcript <path> or --trace <id>, or pass --human for pure hand-written commits."
+            );
+            let _lock = FileLock::acquire(&self.lock_path()).map_err(|e| format!("lock: {e}"))?;
+            let main_oid = self.main_oid()?;
+            let state = self.load_state()?;
+            let op = self.append_op(
+                &actor,
+                OpKind::Reject,
+                format!("Trace required for `{ws_id}`"),
+                &main_oid,
+                &main_oid,
+                Some(ws_id),
+                Some(&ws.head_oid),
+                Some(&ws.head_oid),
+                &state,
+            )?;
+            return Ok(SubmitResult::TraceRequired {
+                reason,
+                op_id: op.id,
             });
         }
 
@@ -688,7 +937,6 @@ impl Graft {
         } else {
             opts.checks.clone()
         };
-        let actor = opts.actor.clone().unwrap_or_else(|| ws_id.to_string());
         let max_attempts = opts.max_attempts.max(1);
 
         for attempt in 0..max_attempts {
@@ -830,12 +1078,58 @@ impl Graft {
                 continue;
             }
 
+            let (final_msg, landed_trace_id) = match provenance.clone() {
+                Some(trace::ResolvedProvenance::Human) => (
+                    trace::format_commit_message_with_provenance(&opts.message, true, None),
+                    None,
+                ),
+                Some(trace::ResolvedProvenance::ExistingTraceId(tid)) => {
+                    let stored = trace::load_and_verify_trace(&self.repo, &self.git_dir, &tid)?;
+                    (
+                        trace::format_commit_message_with_provenance(
+                            &opts.message,
+                            false,
+                            Some(&stored),
+                        ),
+                        Some(stored.trace_id),
+                    )
+                }
+                Some(trace::ResolvedProvenance::DraftTrace(mut tr)) => {
+                    tr.base_commit = Some(main_now.clone());
+                    tr.target_branch = Some(self.config.branch.clone());
+                    let mut touched = stage_delta.changed_paths();
+                    touched.extend(stage_delta.deleted.clone());
+                    tr.touched_files = touched;
+                    tr.verification = VerificationRecord {
+                        outcome: VerificationOutcome::Passed,
+                        checks: check_outputs
+                            .iter()
+                            .map(|c| VerificationCheck {
+                                command: c.command.clone(),
+                                code: c.code,
+                                duration_ms: c.duration_ms,
+                                output_excerpt: c.stdout.lines().take(5).collect::<Vec<_>>().join("\n"),
+                            })
+                            .collect(),
+                    };
+                    let stored =
+                        trace::store_trace(&self.repo, &self.git_dir, &self.graft_dir, &mut tr)?;
+                    let msg = trace::format_commit_message_with_provenance(
+                        &opts.message,
+                        false,
+                        Some(&stored),
+                    );
+                    (msg, Some(stored.trace_id))
+                }
+                None => (opts.message.clone(), None),
+            };
+
             let new_main = git::commit_tree(
                 &self.repo,
                 &self.git_dir,
                 &candidate_tree,
                 &main_now,
-                &opts.message,
+                &final_msg,
                 &actor,
             )?;
             git::update_ref_cas(&self.repo, &self.git_dir, &self.target_ref(), &new_main, &main_now)?;
@@ -859,12 +1153,15 @@ impl Graft {
                     entry.head_oid = new_main.clone();
                     entry.status = WorkspaceStatus::Landed;
                 }
+                if landed_trace_id.is_some() {
+                    entry.last_trace_id = landed_trace_id.clone();
+                }
                 entry.updated_ms = now_ms();
             }
             git::update_ref_force(&self.repo, &self.git_dir, &ws_ref(ws_id), &new_main)?;
             self.save_state(&state)?;
 
-            let op = self.append_op(
+            let op = self.append_op_traced(
                 &actor,
                 OpKind::Land,
                 format!("Landed `{ws_id}` -> {}: {}", short_oid(&new_main), opts.message),
@@ -873,6 +1170,7 @@ impl Graft {
                 Some(ws_id),
                 Some(&prev_ws_head),
                 Some(&new_main),
+                landed_trace_id.as_deref(),
                 &state,
             )?;
             drop(gate_lock);
@@ -884,6 +1182,7 @@ impl Graft {
                 delta: stage_delta,
                 checks: check_outputs,
                 op_id: op.id,
+                trace_id: landed_trace_id,
             });
         }
 
@@ -1028,6 +1327,7 @@ impl Graft {
                 status: wv.status,
                 created_ms: now_ms(),
                 updated_ms: now_ms(),
+                last_trace_id: None,
             });
 
             if wv.status != WorkspaceStatus::Dropped {
@@ -1111,6 +1411,262 @@ impl Graft {
         let base_dir = self.ensure_base(&ws.base_oid)?;
         cow::compute_cow_stats(&ws.id, ws.backend, &base_dir, &ws.path)
             .map_err(|e| format!("compute cow stats: {e}"))
+    }
+
+    // -----------------------------------------------------------------------
+    // SessionTrace Gate, Root Commit, Push Gate, Blame & Historical Backfill
+    // -----------------------------------------------------------------------
+
+    /// Toggle `require_trace` enforcement on this repository.
+    pub fn set_require_trace(&mut self, require: bool) -> Result<(), String> {
+        let _lock = FileLock::acquire(&self.lock_path()).map_err(|e| format!("lock: {e}"))?;
+        self.config.require_trace = require;
+        let cfg_bytes =
+            serde_json::to_vec_pretty(&self.config).map_err(|e| format!("serialize config: {e}"))?;
+        atomic_write(&self.graft_dir.join("config.json"), &cfg_bytes)
+            .map_err(|e| format!("write config: {e}"))
+    }
+
+    /// Commit staged (or `--all`) changes from the live root repo working tree through the
+    /// mechanical `SessionTrace` gate (`--human` allowed for pure hand-written commits).
+    pub fn commit(&self, opts: CommitOpts) -> Result<CommitResult, String> {
+        if opts.message.trim().is_empty() {
+            return Err("commit requires -m <message>".to_string());
+        }
+        if opts.stage_all {
+            git::git_ok(&self.repo, &["add", "-A"], &[])?;
+        }
+        let staged = git::git_ok(&self.repo, &["diff", "--cached", "--name-only"], &[])?;
+        let touched_files: Vec<String> = staged
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if touched_files.is_empty() {
+            return Err("nothing staged to commit (stage files or pass --all)".to_string());
+        }
+
+        let main_before = self.main_oid()?;
+        let provenance = trace::resolve_provenance(
+            &self.repo,
+            None,
+            &TraceResolveOpts {
+                human: opts.human,
+                trace_id: opts.trace_id.clone(),
+                transcript: opts.transcript.clone(),
+                harness: opts.harness.clone(),
+                model: opts.model.clone(),
+                prompt: opts.prompt.clone(),
+                workspace_id: None,
+                base_commit: Some(main_before.clone()),
+                target_branch: Some(self.config.branch.clone()),
+                summary: Some(opts.message.clone()),
+            },
+        )?;
+        if self.config.require_trace && !opts.human && provenance.is_none() {
+            return Err(
+                "commit gate rejected: missing SessionTrace (`trace_id`). Run inside a supported harness, pass --transcript <path> / --trace <id>, or pass --human."
+                    .to_string(),
+            );
+        }
+
+        let _lock = FileLock::acquire(&self.lock_path()).map_err(|e| format!("lock: {e}"))?;
+        let (final_msg, origin, trace_id) = match provenance {
+            Some(trace::ResolvedProvenance::Human) => (
+                trace::format_commit_message_with_provenance(&opts.message, true, None),
+                "human".to_string(),
+                None,
+            ),
+            Some(trace::ResolvedProvenance::ExistingTraceId(tid)) => {
+                let stored = trace::load_and_verify_trace(&self.repo, &self.git_dir, &tid)?;
+                (
+                    trace::format_commit_message_with_provenance(&opts.message, false, Some(&stored)),
+                    "agent_traced".to_string(),
+                    Some(stored.trace_id),
+                )
+            }
+            Some(trace::ResolvedProvenance::DraftTrace(mut tr)) => {
+                tr.touched_files = touched_files.clone();
+                let stored = trace::store_trace(&self.repo, &self.git_dir, &self.graft_dir, &mut tr)?;
+                (
+                    trace::format_commit_message_with_provenance(&opts.message, false, Some(&stored)),
+                    "agent_traced".to_string(),
+                    Some(stored.trace_id),
+                )
+            }
+            None => (opts.message.clone(), "untraced".to_string(), None),
+        };
+
+        git::git_ok(&self.repo, &["commit", "-m", &final_msg], &[])?;
+        let new_head = git::rev_parse(&self.repo, "HEAD")?;
+        let state = self.load_state()?;
+        let op = self.append_op_traced(
+            if opts.human { "user" } else { "agent" },
+            OpKind::Commit,
+            format!("Committed {}: {}", short_oid(&new_head), opts.message),
+            &main_before,
+            &new_head,
+            None,
+            None,
+            None,
+            trace_id.as_deref(),
+            &state,
+        )?;
+
+        Ok(CommitResult {
+            commit: new_head,
+            origin,
+            trace_id,
+            touched_files,
+            op_id: op.id,
+        })
+    }
+
+    /// Verify that all commits in `range` (defaulting to upstream..HEAD or cutoff..HEAD)
+    /// satisfy the `SessionTrace` provenance and secret-scrubbing gate.
+    pub fn verify_traces(&self, range: Option<&str>) -> Result<TraceVerifyReport, String> {
+        let resolved_range = if let Some(r) = range {
+            r.to_string()
+        } else if let Ok(up) = git::git_ok(
+            &self.repo,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+            &[],
+        ) {
+            format!("{up}..HEAD")
+        } else {
+            let remote_ref = format!("refs/remotes/origin/{}", self.config.branch);
+            if git::rev_parse(&self.repo, &remote_ref).is_ok() {
+                format!("{remote_ref}..HEAD")
+            } else {
+                "HEAD".to_string()
+            }
+        };
+        trace::verify_commit_range(
+            &self.repo,
+            &self.git_dir,
+            &resolved_range,
+            self.config.trace_cutoff_oid.as_deref(),
+        )
+    }
+
+    /// Mechanical push gate: verifies every outgoing commit has a valid scrubbed `SessionTrace`
+    /// (or explicit `--human` origin / pre-cutoff status), then pushes branch + `refs/graft/traces`.
+    pub fn push(&self, remote: Option<&str>, refspec: Option<&str>) -> Result<PushResult, String> {
+        let remote = remote.unwrap_or("origin");
+        let target_ref = refspec
+            .map(str::to_string)
+            .unwrap_or_else(|| self.target_ref());
+
+        let remote_branch_ref = format!("refs/remotes/{remote}/{}", self.config.branch);
+        let check_range = if git::rev_parse(&self.repo, &remote_branch_ref).is_ok() {
+            format!("{remote_branch_ref}..HEAD")
+        } else {
+            "HEAD".to_string()
+        };
+
+        let verification = trace::verify_commit_range(
+            &self.repo,
+            &self.git_dir,
+            &check_range,
+            self.config.trace_cutoff_oid.as_deref(),
+        )?;
+        if !verification.ok {
+            let bad: Vec<String> = verification
+                .entries
+                .iter()
+                .filter(|e| e.status == "invalid")
+                .map(|e| format!("{} ({})", short_oid(&e.commit), e.reason.as_deref().unwrap_or("invalid")))
+                .collect();
+            return Err(format!(
+                "push gate rejected {} commit(s) lacking valid SessionTrace or `--human`: {}",
+                verification.violations,
+                bad.join(", ")
+            ));
+        }
+
+        let mut push_refs = vec![target_ref];
+        if git::rev_parse(&self.repo, trace::TRACES_REF).is_ok() {
+            push_refs.push(trace::TRACES_REF.to_string());
+        }
+        if git::rev_parse(&self.repo, trace::TRACE_LINKS_REF).is_ok() {
+            push_refs.push(trace::TRACE_LINKS_REF.to_string());
+        }
+
+        let mut args = vec!["push", remote];
+        for r in &push_refs {
+            args.push(r.as_str());
+        }
+        git::git_ok(&self.repo, &args, &[])?;
+
+        Ok(PushResult {
+            remote: remote.to_string(),
+            pushed_refs: push_refs,
+            verification,
+        })
+    }
+
+    /// Query contributor, prompt, cited `[R<id>]` rules, verification outcome, and trace link for `<file>:<line>`.
+    pub fn blame_why(&self, target: &str) -> Result<BlameWhy, String> {
+        trace::blame_why(&self.repo, &self.git_dir, target)
+    }
+
+    /// Inspect and verify a stored `SessionTrace` by `trace_id`.
+    pub fn trace_show(&self, trace_id: &str) -> Result<StoredTrace, String> {
+        trace::load_and_verify_trace(&self.repo, &self.git_dir, trace_id)
+    }
+
+    /// Optional backfill matching historical Git commits by timestamp + touched paths against local transcripts.
+    pub fn trace_backfill(&self, limit: Option<usize>, dry_run: bool) -> Result<BackfillReport, String> {
+        let _lock = FileLock::acquire(&self.lock_path()).map_err(|e| format!("lock: {e}"))?;
+        trace::backfill_traces(&self.repo, &self.git_dir, &self.graft_dir, limit, dry_run)
+    }
+
+    /// Install `.git/hooks/commit-msg` and `.git/hooks/pre-push` mechanical trace gates.
+    pub fn install_hooks(&self) -> Result<Vec<PathBuf>, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let hooks_dir = self.git_dir.join("hooks");
+        fs::create_dir_all(&hooks_dir).map_err(|e| format!("mkdir hooks: {e}"))?;
+
+        let commit_msg_path = hooks_dir.join("commit-msg");
+        let commit_msg_body = "#!/bin/sh\n\
+# graft-trace-hook\n\
+MSG_FILE=\"$1\"\n\
+if grep -qE '^(Graft-Trace: [0-9a-f]{40,64}|Graft-Origin: human)$' \"$MSG_FILE\"; then\n\
+  exit 0\n\
+fi\n\
+echo \"graft: commit rejected — missing 'Graft-Trace: <hash>' or 'Graft-Origin: human' trailer (use 'graft commit' or 'graft submit')\" >&2\n\
+exit 1\n";
+
+        let pre_push_path = hooks_dir.join("pre-push");
+        let pre_push_body = "#!/bin/sh\n\
+# graft-trace-hook\n\
+set -e\n\
+if command -v graft >/dev/null 2>&1; then\n\
+  graft --repo \"$(git rev-parse --show-toplevel)\" trace verify >/dev/null\n\
+fi\n";
+
+        let mut installed = Vec::new();
+        for (path, body) in [(commit_msg_path, commit_msg_body), (pre_push_path, pre_push_body)] {
+            if path.exists() {
+                let existing = fs::read_to_string(&path).unwrap_or_default();
+                if !existing.contains("graft-trace-hook") {
+                    return Err(format!(
+                        "hook `{}` already exists and is not managed by graft",
+                        path.display()
+                    ));
+                }
+            }
+            fs::write(&path, body).map_err(|e| format!("write {}: {e}", path.display()))?;
+            let mut perms = fs::metadata(&path)
+                .map_err(|e| format!("stat {}: {e}", path.display()))?
+                .permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms)
+                .map_err(|e| format!("chmod {}: {e}", path.display()))?;
+            installed.push(path);
+        }
+        Ok(installed)
     }
 
     // -----------------------------------------------------------------------
@@ -1213,6 +1769,34 @@ impl Graft {
         ws_after: Option<&str>,
         state: &State,
     ) -> Result<Op, String> {
+        self.append_op_traced(
+            actor,
+            kind,
+            summary,
+            main_before,
+            main_after,
+            workspace,
+            ws_before,
+            ws_after,
+            None,
+            state,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_op_traced(
+        &self,
+        actor: &str,
+        kind: OpKind,
+        summary: String,
+        main_before: &str,
+        main_after: &str,
+        workspace: Option<&str>,
+        ws_before: Option<&str>,
+        ws_after: Option<&str>,
+        trace_id: Option<&str>,
+        state: &State,
+    ) -> Result<Op, String> {
         let existing = self.oplog(None)?;
         let seq = existing.len() + 1;
         let parent = existing.last().map(|o| o.id.clone());
@@ -1244,6 +1828,7 @@ impl Graft {
             workspace: workspace.map(str::to_string),
             ws_before: ws_before.map(str::to_string),
             ws_after: ws_after.map(str::to_string),
+            trace_id: trace_id.map(str::to_string),
             view: View {
                 main_oid: main_after.to_string(),
                 workspaces,

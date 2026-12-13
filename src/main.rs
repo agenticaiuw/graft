@@ -1,26 +1,31 @@
 //! Minimal Graft CLI with `--json` output on every command for Hive & agent harnesses.
 
-use graft::{Backend, Graft, RebaseResult, SubmitOpts, SubmitResult};
+use graft::{Backend, CommitOpts, Graft, RebaseResult, SnapshotOpts, SubmitOpts, SubmitResult};
 use serde_json::json;
 use std::env;
 use std::path::PathBuf;
 use std::process;
 
 const USAGE: &str = "\
-graft — agent-native CoW VCS & atomic staging gate
+graft — agent-native CoW VCS, SessionTrace provenance & atomic staging gate
 
 USAGE:
   graft [--repo <path>] [--json] <command> [args...]
 
 COMMANDS:
-  init [--branch <name>] [--backend <auto|apfs|overlayfs|reflink|delta|copy>] [--check <cmd>]...
+  init [--branch <name>] [--backend <auto|apfs|overlayfs|reflink|delta|copy>] [--check <cmd>]... [--no-require-trace] [--hooks]
   spawn <id> [--backend <auto|apfs|overlayfs|reflink|delta|copy>]
   ls
   status <id>
   diff <id>
-  snapshot <id> [-m <msg>]
+  snapshot <id> [-m <msg>] [--human] [--trace <id>] [--transcript <path>] [--require-trace]
   rebase <id>
-  submit <id> -m <msg> [--actor <name>] [--check <cmd>]... [--keep]
+  submit <id> -m <msg> [--actor <name>] [--check <cmd>]... [--keep] [--human] [--trace <id>] [--transcript <path>]
+  commit -m <msg> [-a|--all] [--human] [--trace <id>] [--transcript <path>]
+  push [<remote>] [<refspec>]
+  blame --why <file>:<line>
+  trace <show <id> | verify [<range>] | backfill [--limit <n>] [--dry-run]>
+  install-hooks
   op [log] [-n <limit>]
   undo [--ws <id>]
   restore <op_id>
@@ -74,6 +79,8 @@ fn run() -> Result<(), String> {
             let mut branch = None;
             let mut backend = Backend::Auto;
             let mut checks = Vec::new();
+            let mut no_require_trace = false;
+            let mut hooks = false;
             let mut j = 0;
             while j < args.len() {
                 match args[j].as_str() {
@@ -86,10 +93,24 @@ fn run() -> Result<(), String> {
                     "--check" | "-c" => {
                         checks.push(next_val(args, &mut j, "--check")?);
                     }
+                    "--no-require-trace" => {
+                        no_require_trace = true;
+                        j += 1;
+                    }
+                    "--hooks" => {
+                        hooks = true;
+                        j += 1;
+                    }
                     other => return Err(format!("unknown init flag: {other}")),
                 }
             }
-            let g = Graft::init(&repo_path, branch, backend, checks)?;
+            let mut g = Graft::init(&repo_path, branch, backend, checks)?;
+            if no_require_trace {
+                g.set_require_trace(false)?;
+            }
+            if hooks {
+                g.install_hooks()?;
+            }
             let main = g.main_oid()?;
             if json_mode {
                 emit_json(&json!({
@@ -98,13 +119,16 @@ fn run() -> Result<(), String> {
                     "main": main,
                     "default_backend": g.config.default_backend,
                     "default_checks": g.config.default_checks,
+                    "require_trace": g.config.require_trace,
+                    "trace_cutoff_oid": g.config.trace_cutoff_oid,
                 }));
             } else {
                 println!(
-                    "Initialized graft in {} (branch={}, main={})",
+                    "Initialized graft in {} (branch={}, main={}, require_trace={})",
                     g.repo.display(),
                     g.config.branch,
-                    short(&main)
+                    short(&main),
+                    g.config.require_trace
                 );
             }
         }
@@ -198,24 +222,40 @@ fn run() -> Result<(), String> {
         }
 
         "snapshot" => {
-            let id = args.first().ok_or("usage: graft snapshot <id> [-m <msg>]")?;
-            let mut msg = None;
+            let id = args.first().ok_or("usage: graft snapshot <id> [-m <msg>] [--human] [--trace <id>] [--transcript <path>]")?;
+            let mut sopts = SnapshotOpts::default();
             let mut j = 1;
             while j < args.len() {
                 match args[j].as_str() {
-                    "-m" | "--message" => msg = Some(next_val(args, &mut j, "-m")?),
+                    "-m" | "--message" => sopts.message = Some(next_val(args, &mut j, "-m")?),
+                    "--human" => {
+                        sopts.human = true;
+                        j += 1;
+                    }
+                    "--require-trace" => {
+                        sopts.require_trace = true;
+                        j += 1;
+                    }
+                    "--trace" => sopts.trace_id = Some(next_val(args, &mut j, "--trace")?),
+                    "--transcript" => {
+                        sopts.transcript = Some(PathBuf::from(next_val(args, &mut j, "--transcript")?));
+                    }
+                    "--harness" => sopts.harness = Some(next_val(args, &mut j, "--harness")?),
+                    "--model" => sopts.model = Some(next_val(args, &mut j, "--model")?),
+                    "--prompt" => sopts.prompt = Some(next_val(args, &mut j, "--prompt")?),
                     other => return Err(format!("unknown snapshot flag: {other}")),
                 }
             }
             let g = Graft::open(&repo_path)?;
-            let (ws, changed) = g.snapshot(id, msg.as_deref())?;
+            let (ws, changed) = g.snapshot_with_opts(id, sopts)?;
             if json_mode {
                 emit_json(&json!({ "workspace": ws, "changed": changed }));
             } else {
                 println!(
-                    "snapshot {} -> {} (changed={changed})",
+                    "snapshot {} -> {} (changed={changed}, trace={})",
                     ws.id,
-                    short(&ws.head_oid)
+                    short(&ws.head_oid),
+                    ws.last_trace_id.as_deref().map(short).unwrap_or("-")
                 );
             }
         }
@@ -254,11 +294,17 @@ fn run() -> Result<(), String> {
         "submit" => {
             let id = args
                 .first()
-                .ok_or("usage: graft submit <id> -m <msg> [--check <cmd>]... [--keep]")?;
+                .ok_or("usage: graft submit <id> -m <msg> [--check <cmd>]... [--keep] [--human | --trace <id> | --transcript <path>]")?;
             let mut msg = None;
             let mut actor = None;
             let mut checks = Vec::new();
             let mut keep = false;
+            let mut human = false;
+            let mut trace_id = None;
+            let mut transcript = None;
+            let mut harness = None;
+            let mut model = None;
+            let mut prompt = None;
             let mut j = 1;
             while j < args.len() {
                 match args[j].as_str() {
@@ -269,13 +315,42 @@ fn run() -> Result<(), String> {
                         keep = true;
                         j += 1;
                     }
+                    "--human" => {
+                        human = true;
+                        j += 1;
+                    }
+                    "--trace" => trace_id = Some(next_val(args, &mut j, "--trace")?),
+                    "--transcript" => {
+                        transcript = Some(PathBuf::from(next_val(args, &mut j, "--transcript")?));
+                    }
+                    "--harness" => harness = Some(next_val(args, &mut j, "--harness")?),
+                    "--model" => model = Some(next_val(args, &mut j, "--model")?),
+                    "--prompt" => prompt = Some(next_val(args, &mut j, "--prompt")?),
                     other => return Err(format!("unknown submit flag: {other}")),
                 }
             }
             let message = msg.ok_or("submit requires -m <message>")?;
-            let mut opts = SubmitOpts::new(message).checks(checks).keep_workspace(keep);
+            let mut opts = SubmitOpts::new(message)
+                .checks(checks)
+                .keep_workspace(keep)
+                .human(human);
             if let Some(a) = actor {
                 opts = opts.actor(a);
+            }
+            if let Some(tid) = trace_id {
+                opts = opts.trace_id(tid);
+            }
+            if let Some(tp) = transcript {
+                opts = opts.transcript(tp);
+            }
+            if let Some(h) = harness {
+                opts = opts.harness(h);
+            }
+            if let Some(m) = model {
+                opts = opts.model(m);
+            }
+            if let Some(p) = prompt {
+                opts = opts.prompt(p);
             }
             let g = Graft::open(&repo_path)?;
             let res = g.submit(id, opts)?;
@@ -283,6 +358,7 @@ fn run() -> Result<(), String> {
                 SubmitResult::Landed { .. } | SubmitResult::NoChanges { .. } => 0,
                 SubmitResult::Conflict { .. } => 2,
                 SubmitResult::CheckFailed { .. } => 3,
+                SubmitResult::TraceRequired { .. } => 4,
             };
             if json_mode {
                 emit_json(&res);
@@ -293,10 +369,12 @@ fn run() -> Result<(), String> {
                         rebased,
                         attempts,
                         op_id,
+                        trace_id,
                         ..
                     } => println!(
-                        "landed {} (rebased={rebased}, attempts={attempts}, op={op_id})",
-                        short(commit)
+                        "landed {} (rebased={rebased}, attempts={attempts}, op={op_id}, trace={})",
+                        short(commit),
+                        trace_id.as_deref().map(short).unwrap_or("human")
                     ),
                     SubmitResult::NoChanges { main } => {
                         println!("no changes (main={})", short(main))
@@ -310,10 +388,243 @@ fn run() -> Result<(), String> {
                             failed.code, failed.command, failed.stderr
                         )
                     }
+                    SubmitResult::TraceRequired { reason, op_id } => {
+                        eprintln!("trace required (op={op_id}): {reason}")
+                    }
                 }
             }
             if exit_code != 0 {
                 process::exit(exit_code);
+            }
+        }
+
+        "commit" => {
+            let mut copts = CommitOpts::default();
+            let mut j = 0;
+            while j < args.len() {
+                match args[j].as_str() {
+                    "-m" | "--message" => copts.message = next_val(args, &mut j, "-m")?,
+                    "-a" | "--all" => {
+                        copts.stage_all = true;
+                        j += 1;
+                    }
+                    "--human" => {
+                        copts.human = true;
+                        j += 1;
+                    }
+                    "--trace" => copts.trace_id = Some(next_val(args, &mut j, "--trace")?),
+                    "--transcript" => {
+                        copts.transcript = Some(PathBuf::from(next_val(args, &mut j, "--transcript")?));
+                    }
+                    "--harness" => copts.harness = Some(next_val(args, &mut j, "--harness")?),
+                    "--model" => copts.model = Some(next_val(args, &mut j, "--model")?),
+                    "--prompt" => copts.prompt = Some(next_val(args, &mut j, "--prompt")?),
+                    other => return Err(format!("unknown commit flag: {other}")),
+                }
+            }
+            if copts.message.is_empty() {
+                return Err("usage: graft commit -m <msg> [-a|--all] [--human | --trace <id> | --transcript <path>]".to_string());
+            }
+            let g = Graft::open(&repo_path)?;
+            let res = g.commit(copts)?;
+            if json_mode {
+                emit_json(&res);
+            } else {
+                println!(
+                    "committed {} (origin={}, trace={})",
+                    short(&res.commit),
+                    res.origin,
+                    res.trace_id.as_deref().map(short).unwrap_or("-")
+                );
+            }
+        }
+
+        "push" => {
+            let remote = args.first().map(String::as_str);
+            let refspec = args.get(1).map(String::as_str);
+            let g = Graft::open(&repo_path)?;
+            let res = g.push(remote, refspec)?;
+            if json_mode {
+                emit_json(&res);
+            } else {
+                println!(
+                    "pushed {} -> {} (verified {} commits)",
+                    res.pushed_refs.join(", "),
+                    res.remote,
+                    res.verification.checked
+                );
+            }
+        }
+
+        "blame" => {
+            let mut target = None;
+            let mut j = 0;
+            while j < args.len() {
+                match args[j].as_str() {
+                    "--why" => j += 1,
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown blame flag: {other}"));
+                    }
+                    other => {
+                        target = Some(other.to_string());
+                        j += 1;
+                    }
+                }
+            }
+            let spec = target.ok_or("usage: graft blame --why <file>:<line>")?;
+            let g = Graft::open(&repo_path)?;
+            let res = g.blame_why(&spec)?;
+            if json_mode {
+                emit_json(&res);
+            } else {
+                println!("{}:{}  {}", res.file, res.line, res.code);
+                println!(
+                    "author:  {} (@{})",
+                    res.author_name, res.author_handle
+                );
+                if let (Some(h), Some(m)) = (&res.harness, &res.model) {
+                    println!("agent:   {} ({})", h, m);
+                }
+                println!("time:    {}", res.timestamp);
+                println!("commit:  {} {}", short(&res.commit), res.commit_summary);
+                println!("origin:  {}", res.origin);
+                if let Some(ref p) = res.prompt {
+                    println!("prompt:  {}", p.lines().next().unwrap_or(""));
+                }
+                if !res.cited_rules.is_empty() {
+                    println!("rules:   {}", res.cited_rules.join(", "));
+                }
+                println!(
+                    "verify:  {} ({} checks)",
+                    res.verification.outcome.as_str(),
+                    res.verification.checks.len()
+                );
+                if let Some(ref tid) = res.trace_id {
+                    println!(
+                        "trace:   {} ({})",
+                        tid,
+                        res.trace_ref.as_deref().unwrap_or(tid)
+                    );
+                }
+            }
+        }
+
+        "trace" => {
+            let sub = args.first().map(String::as_str).ok_or(
+                "usage: graft trace <show <id> | verify [<range>] | backfill [--limit <n>] [--dry-run]>",
+            )?;
+            let rest_args = &args[1..];
+            let g = Graft::open(&repo_path)?;
+            match sub {
+                "show" => {
+                    let tid = rest_args
+                        .first()
+                        .ok_or("usage: graft trace show <trace_id>")?;
+                    let stored = g.trace_show(tid)?;
+                    if json_mode {
+                        emit_json(&stored);
+                    } else {
+                        println!(
+                            "trace={} ref={} author={} (@{}) harness={} model={}",
+                            stored.trace_id,
+                            stored.trace_ref,
+                            stored.trace.contributor.author_name,
+                            stored.trace.contributor.author_handle,
+                            stored.trace.contributor.harness,
+                            stored.trace.contributor.model
+                        );
+                        println!("summary: {}", stored.trace.summary);
+                        if !stored.trace.cited_rules.is_empty() {
+                            println!("rules:   {}", stored.trace.cited_rules.join(", "));
+                        }
+                        println!(
+                            "verify:  {}",
+                            stored.trace.verification.outcome.as_str()
+                        );
+                    }
+                }
+                "verify" => {
+                    let range = rest_args.first().map(String::as_str);
+                    let rep = g.verify_traces(range)?;
+                    if json_mode {
+                        emit_json(&rep);
+                    } else {
+                        println!(
+                            "verified {} commits in {} (violations={})",
+                            rep.checked, rep.range, rep.violations
+                        );
+                        for e in &rep.entries {
+                            if e.status == "invalid" {
+                                eprintln!(
+                                    "  INVALID {} {}",
+                                    short(&e.commit),
+                                    e.reason.as_deref().unwrap_or("")
+                                );
+                            }
+                        }
+                    }
+                    if !rep.ok {
+                        process::exit(4);
+                    }
+                }
+                "backfill" => {
+                    let mut limit = None;
+                    let mut dry_run = false;
+                    let mut j = 0;
+                    while j < rest_args.len() {
+                        match rest_args[j].as_str() {
+                            "-n" | "--limit" => {
+                                let v = next_val(rest_args, &mut j, "--limit")?;
+                                limit = Some(
+                                    v.parse::<usize>()
+                                        .map_err(|_| format!("invalid limit: {v}"))?,
+                                );
+                            }
+                            "--dry-run" => {
+                                dry_run = true;
+                                j += 1;
+                            }
+                            other => return Err(format!("unknown backfill flag: {other}")),
+                        }
+                    }
+                    let rep = g.trace_backfill(limit, dry_run)?;
+                    if json_mode {
+                        emit_json(&rep);
+                    } else {
+                        println!(
+                            "backfill scanned={} skipped={} matched={} unmatched={} dry_run={}",
+                            rep.scanned_commits,
+                            rep.skipped_already_traced,
+                            rep.matched,
+                            rep.unmatched,
+                            rep.dry_run
+                        );
+                        println!("{}", rep.pre_trace_note);
+                        for m in &rep.matches {
+                            println!(
+                                "  {} -> {} ({}, {}, files={})",
+                                short(&m.commit),
+                                short(&m.trace_id),
+                                m.harness,
+                                m.confidence,
+                                m.matched_files.join(",")
+                            );
+                        }
+                    }
+                }
+                other => return Err(format!("unknown trace subcommand `{other}`")),
+            }
+        }
+
+        "install-hooks" => {
+            let g = Graft::open(&repo_path)?;
+            let installed = g.install_hooks()?;
+            if json_mode {
+                emit_json(&json!({ "hooks": installed }));
+            } else {
+                for p in installed {
+                    println!("installed {}", p.display());
+                }
             }
         }
 

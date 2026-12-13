@@ -211,9 +211,11 @@ fn agentfs_delta_overlay_zero_materialization() {
     let res = g
         .submit(
             "delta-agent",
-            SubmitOpts::new("delta overlay update").check(
-                "test -f src/added.txt && test ! -e src/obsolete.txt && grep -q 'hello from delta' src/keep.txt && test -f assets/big.bin",
-            ),
+            SubmitOpts::new("delta overlay update")
+                .prompt("Apply delta overlay update")
+                .check(
+                    "test -f src/added.txt && test ! -e src/obsolete.txt && grep -q 'hello from delta' src/keep.txt && test -f assets/big.bin",
+                ),
         )
         .expect("submit delta");
 
@@ -293,7 +295,9 @@ fn concurrent_agents_atomic_staging_and_auto_rebase() {
 
             g_c.submit(
                 &ws_id,
-                SubmitOpts::new(format!("land worker {i}")).actor(&ws_id),
+                SubmitOpts::new(format!("land worker {i}"))
+                    .actor(&ws_id)
+                    .prompt(format!("Complete worker {i} slot in registry [R7]")),
             )
             .expect("submit")
         }));
@@ -392,13 +396,17 @@ fn staging_gate_rejects_textual_and_semantic_conflicts() {
     )
     .unwrap();
 
-    let res_a = g.submit("tx-a", SubmitOpts::new("tx-a lands")).unwrap();
+    let res_a = g
+        .submit("tx-a", SubmitOpts::new("tx-a lands").human(true))
+        .unwrap();
     let m1 = match res_a {
         SubmitResult::Landed { commit, .. } => commit,
         other => panic!("expected tx-a to land, got {other:?}"),
     };
 
-    let res_b = g.submit("tx-b", SubmitOpts::new("tx-b conflicts")).unwrap();
+    let res_b = g
+        .submit("tx-b", SubmitOpts::new("tx-b conflicts").human(true))
+        .unwrap();
     match res_b {
         SubmitResult::Conflict { files, main, .. } => {
             assert!(files.iter().any(|f| f == "calc.rs"), "expected calc.rs conflict, got {files:?}");
@@ -427,7 +435,10 @@ fn staging_gate_rejects_textual_and_semantic_conflicts() {
     .unwrap();
 
     let m2 = match g
-        .submit("refactor", SubmitOpts::new("rename compute -> compute_v2"))
+        .submit(
+            "refactor",
+            SubmitOpts::new("rename compute -> compute_v2").human(true),
+        )
         .unwrap()
     {
         SubmitResult::Landed { commit, .. } => commit,
@@ -446,9 +457,11 @@ fn staging_gate_rejects_textual_and_semantic_conflicts() {
     let res_caller = g
         .submit(
             "caller",
-            SubmitOpts::new("add extra caller").check(
-                "rustc main.rs -o ./b1 && ./b1 && rustc extra.rs -o ./b2 && ./b2 && rm -f ./b1 ./b2",
-            ),
+            SubmitOpts::new("add extra caller")
+                .human(true)
+                .check(
+                    "rustc main.rs -o ./b1 && ./b1 && rustc extra.rs -o ./b2 && ./b2 && rm -f ./b1 ./b2",
+                ),
         )
         .unwrap();
 
@@ -516,7 +529,10 @@ fn oplog_instant_rollback_and_git_fsck() {
     assert!(g.read_file("dev", "stray.tmp").unwrap().is_none());
 
     // Land v2 onto main -> M1
-    let (m1, land_op_id) = match g.submit("dev", SubmitOpts::new("land v2")).unwrap() {
+    let (m1, land_op_id) = match g
+        .submit("dev", SubmitOpts::new("land v2").human(true))
+        .unwrap()
+    {
         SubmitResult::Landed { commit, op_id, .. } => (commit, op_id),
         other => panic!("expected Landed, got {other:?}"),
     };
@@ -601,8 +617,9 @@ fn cli_json_end_to_end_hive_workflow() {
     let stats_v = run_cli(&["cow-stats", "hive-agent-1"]);
     assert_eq!(stats_v["workspace"], "hive-agent-1");
 
-    let submit_v = run_cli(&["submit", "hive-agent-1", "-m", "add feature"]);
+    let submit_v = run_cli(&["submit", "hive-agent-1", "-m", "add feature", "--prompt", "Build feature [R1]"]);
     assert_eq!(submit_v["outcome"], "landed");
+    assert!(submit_v["trace_id"].as_str().is_some());
     assert_eq!(
         fs::read_to_string(repo.dir.join("feature.txt")).unwrap(),
         "built by hive\n"
@@ -617,4 +634,434 @@ fn cli_json_end_to_end_hive_workflow() {
 
     let drop_v = run_cli(&["drop", "hive-agent-1"]);
     assert_eq!(drop_v["kind"], "drop");
+}
+
+// ---------------------------------------------------------------------------
+// 7. SessionTrace Mechanical Gate: Reject Untraced, Allow `--human` & Push Gate
+// ---------------------------------------------------------------------------
+
+fn clear_harness_env(cmd: &mut Command) {
+    for k in [
+        "GRAFT_TRANSCRIPT",
+        "GRAFT_TRACE_ID",
+        "ANTIGRAVITY_TRANSCRIPT",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_APP_DATA_DIR",
+        "ANTIGRAVITY_BRAIN_DIR",
+        "CLAUDE_TRANSCRIPT",
+        "CLAUDE_SESSION_ID",
+        "CLAUDE_PROJECTS_DIR",
+        "CODEX_TRANSCRIPT",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSIONS_DIR",
+    ] {
+        cmd.env_remove(k);
+    }
+    cmd.env("GRAFT_ANTIGRAVITY_DIR", "");
+    cmd.env("GRAFT_CLAUDE_DIR", "");
+    cmd.env("GRAFT_CODEX_DIR", "");
+}
+
+#[test]
+fn session_trace_gate_rejects_untraced_allows_human_and_gates_push() {
+    let repo = TempRepo::new("trace-gate");
+    repo.write("README.md", b"# trace gate\n");
+    let m0 = repo.commit("initial pre-graft commit");
+
+    // Set up bare remote for push gate verification.
+    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let remote_dir = std::env::temp_dir().join(format!(
+        "graft-e2e-remote-gate-{}-{id}.git",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&remote_dir);
+    run_git(
+        &repo.dir,
+        &["init", "--bare", remote_dir.to_str().unwrap()],
+    );
+    run_git(
+        &repo.dir,
+        &["remote", "add", "origin", remote_dir.to_str().unwrap()],
+    );
+    run_git(&repo.dir, &["push", "-u", "origin", "main"]);
+
+    let bin = env!("CARGO_BIN_EXE_graft");
+    let run_isolated = |args: &[&str], extra_envs: &[(&str, &str)]| -> std::process::Output {
+        let mut c = Command::new(bin);
+        c.arg("--repo").arg(&repo.dir).arg("--json").args(args);
+        clear_harness_env(&mut c);
+        for (k, v) in extra_envs {
+            c.env(k, v);
+        }
+        c.output().expect("run graft cli")
+    };
+
+    let init_out = run_isolated(&["init"], &[]);
+    assert!(init_out.status.success());
+
+    let sp_out = run_isolated(&["spawn", "untraced-agent"], &[]);
+    assert!(sp_out.status.success());
+    let ws: serde_json::Value = serde_json::from_slice(&sp_out.stdout).unwrap();
+    let ws_path = PathBuf::from(ws["path"].as_str().unwrap());
+    fs::write(ws_path.join("hack.txt"), b"no trace\n").unwrap();
+
+    // Agent submit without transcript/trace or --human MUST fail with exit code 4 & trace_required!
+    let rej = run_isolated(&["submit", "untraced-agent", "-m", "untraced change"], &[]);
+    assert_eq!(rej.status.code(), Some(4));
+    let rej_json: serde_json::Value = serde_json::from_slice(&rej.stdout).unwrap();
+    assert_eq!(rej_json["outcome"], "trace_required");
+    assert_eq!(run_git(&repo.dir, &["rev-parse", "main"]), m0);
+
+    // `graft commit` without transcript or --human MUST also fail!
+    repo.write("manual.txt", b"hand edit\n");
+    run_git(&repo.dir, &["add", "manual.txt"]);
+    let bad_commit = run_isolated(&["commit", "-m", "untraced direct commit"], &[]);
+    assert!(!bad_commit.status.success());
+
+    // Explicit `--human` succeeds for hand-written commits and stamps `Graft-Origin: human`.
+    let ok_human = run_isolated(&["commit", "-m", "hand-written change", "--human"], &[]);
+    assert!(
+        ok_human.status.success(),
+        "human commit failed: {}",
+        String::from_utf8_lossy(&ok_human.stderr)
+    );
+    let hc_json: serde_json::Value = serde_json::from_slice(&ok_human.stdout).unwrap();
+    assert_eq!(hc_json["origin"], "human");
+
+    // Raw untraced `git commit` bypasses CLI, so `graft push` MUST reject it!
+    repo.write("bypass.txt", b"raw git commit\n");
+    let raw_oid = repo.commit("raw untraced commit");
+    let bad_push = run_isolated(&["push"], &[]);
+    assert!(
+        !bad_push.status.success(),
+        "push gate must reject untraced commit {raw_oid}"
+    );
+
+    // Reset past the raw untraced commit, then push the valid `--human` commit cleanly!
+    run_git(&repo.dir, &["reset", "--hard", "HEAD~1"]);
+    let ok_push = run_isolated(&["push"], &[]);
+    assert!(
+        ok_push.status.success(),
+        "push failed: {}",
+        String::from_utf8_lossy(&ok_push.stderr)
+    );
+    let push_json: serde_json::Value = serde_json::from_slice(&ok_push.stdout).unwrap();
+    assert_eq!(push_json["verification"]["ok"], true);
+
+    let _ = fs::remove_dir_all(&remote_dir);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Automatic Adapters (Antigravity, Claude Code, Codex), Scrubbing & Blame
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_trace_adapters_scrubbing_and_blame_why() {
+    let repo = TempRepo::new("trace-adapters");
+    run_git(&repo.dir, &["config", "user.name", "Evan Liu"]);
+    run_git(
+        &repo.dir,
+        &["config", "user.email", "173673706+evan1liu@users.noreply.github.com"],
+    );
+    repo.write("src/lib.rs", b"pub fn base() -> i32 { 1 }\n");
+    repo.commit("base");
+
+    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let harness_root = std::env::temp_dir().join(format!(
+        "graft-e2e-harnesses-{}-{id}",
+        std::process::id()
+    ));
+    let agy_dir = harness_root.join("agy");
+    let claude_dir = harness_root.join("claude");
+    let codex_dir = harness_root.join("codex");
+    fs::create_dir_all(&agy_dir).unwrap();
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::create_dir_all(&codex_dir).unwrap();
+
+    let repo_canon = fs::canonicalize(&repo.dir).unwrap();
+    let repo_str = repo_canon.to_string_lossy().into_owned();
+
+    let bin = env!("CARGO_BIN_EXE_graft");
+    let run_with_roots = |args: &[&str], active_harness: &str| -> serde_json::Value {
+        let mut c = Command::new(bin);
+        c.arg("--repo").arg(&repo.dir).arg("--json").args(args);
+        clear_harness_env(&mut c);
+        match active_harness {
+            "antigravity" => {
+                c.env("GRAFT_ANTIGRAVITY_DIR", &agy_dir);
+            }
+            "claude" => {
+                c.env("GRAFT_CLAUDE_DIR", &claude_dir);
+            }
+            "codex" => {
+                c.env("GRAFT_CODEX_DIR", &codex_dir);
+            }
+            _ => {}
+        }
+        let out = c.output().expect("spawn graft");
+        assert!(
+            out.status.success(),
+            "graft {:?} failed: stderr={}\nstdout={}",
+            args,
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid json")
+    };
+
+    run_with_roots(&["init", "--check", "test -f src/lib.rs"], "none");
+
+    // 1. Antigravity automatic discovery + intense secret/PII/home scrubbing
+    let agy_conv = agy_dir.join("conv-abc").join(".system_generated").join("logs");
+    fs::create_dir_all(&agy_conv).unwrap();
+    let agy_lines = [
+        serde_json::json!({
+            "step_index": 0,
+            "source": "USER",
+            "type": "USER_INPUT",
+            "created_at": "2026-12-13T01:00:00Z",
+            "content": format!(
+                "Implement auth check [R12] [R42] in {repo_str}/src/auth.rs. Secrets: sk-proj-secret1234567890abcdef ghp_abcdef1234567890abcdef Authorization: Bearer my_secret_bearer_token_99 API_KEY=dotenv_secret_val alice@personal.com +1-415-555-0192 4532-0151-1283-0366 /Users/secretdev/.ssh/id_rsa -----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----"
+            )
+        }),
+        serde_json::json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-13T01:00:05Z",
+            "model": "gemini-4-hydrogen-tiered-xhigh",
+            "thinking": "Checked [R12] and added auth guard.",
+            "tool_calls": [{"name": "write_file", "args": {"Path": format!("{repo_str}/src/auth.rs")}}]
+        }),
+    ];
+    fs::write(
+        agy_conv.join("transcript.jsonl"),
+        agy_lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    run_with_roots(&["spawn", "w-agy"], "antigravity");
+    let w_agy_path = repo.dir.join(".graft/ws/w-agy");
+    fs::write(
+        w_agy_path.join("src/auth.rs"),
+        b"pub fn auth_ok(tok: &str) -> bool {\n    !tok.is_empty()\n}\n",
+    )
+    .unwrap();
+    let sub_agy = run_with_roots(&["submit", "w-agy", "-m", "add auth guard"], "antigravity");
+    assert_eq!(sub_agy["outcome"], "landed");
+    let agy_tid = sub_agy["trace_id"].as_str().unwrap().to_string();
+
+    // Verify stored SessionTrace blob has contributor attribution & ZERO leaked secrets/PII/home paths!
+    let show_agy = run_with_roots(&["trace", "show", &agy_tid], "antigravity");
+    let show_str = show_agy.to_string();
+    assert_eq!(show_agy["trace"]["contributor"]["author_name"], "Evan Liu");
+    assert_eq!(show_agy["trace"]["contributor"]["author_handle"], "evan1liu");
+    assert_eq!(show_agy["trace"]["contributor"]["harness"], "antigravity");
+    assert_eq!(show_agy["trace"]["contributor"]["model"], "gemini-4-hydrogen-tiered-xhigh");
+    assert_eq!(show_agy["trace"]["verification"]["outcome"], "passed");
+    assert!(!show_str.contains("sk-proj-"));
+    assert!(!show_str.contains("ghp_abcdef"));
+    assert!(!show_str.contains("my_secret_bearer_token_99"));
+    assert!(!show_str.contains("dotenv_secret_val"));
+    assert!(!show_str.contains("alice@personal.com"));
+    assert!(!show_str.contains("555-0192"));
+    assert!(!show_str.contains("4532-0151-1283-0366"));
+    assert!(!show_str.contains("OPENSSH PRIVATE KEY"));
+    assert!(!show_str.contains("/Users/"));
+
+    // Verify `graft blame --why src/auth.rs:2` returns author, prompt, cited rules, verification, trace link!
+    let blame_agy = run_with_roots(&["blame", "--why", "src/auth.rs:2"], "antigravity");
+    assert_eq!(blame_agy["author_name"], "Evan Liu");
+    assert_eq!(blame_agy["author_handle"], "evan1liu");
+    assert_eq!(blame_agy["harness"], "antigravity");
+    assert_eq!(blame_agy["model"], "gemini-4-hydrogen-tiered-xhigh");
+    assert_eq!(blame_agy["origin"], "agent_traced");
+    assert_eq!(blame_agy["cited_rules"], serde_json::json!(["R12", "R42"]));
+    assert_eq!(blame_agy["verification"]["outcome"], "passed");
+    assert_eq!(blame_agy["trace_id"], agy_tid);
+    assert!(blame_agy["prompt"].as_str().unwrap().contains("Implement auth check"));
+
+    // 2. Claude Code automatic discovery
+    let claude_proj = claude_dir.join("proj-1");
+    fs::create_dir_all(&claude_proj).unwrap();
+    let claude_lines = [
+        serde_json::json!({
+            "type": "user",
+            "sessionId": "claude-sess-1",
+            "cwd": repo_str,
+            "timestamp": "2026-12-13T01:10:00Z",
+            "message": {"role": "user", "content": "Add rate limiter [R77]"}
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "claude-sess-1",
+            "cwd": repo_str,
+            "timestamp": "2026-12-13T01:10:08Z",
+            "message": {
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "content": [
+                    {"type": "text", "text": "Writing src/ratelimit.rs per [R77]."},
+                    {"type": "tool_use", "name": "Write", "input": {"file_path": format!("{repo_str}/src/ratelimit.rs")}}
+                ]
+            }
+        }),
+    ];
+    fs::write(
+        claude_proj.join("claude-sess-1.jsonl"),
+        claude_lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    run_with_roots(&["spawn", "w-claude"], "claude");
+    fs::write(
+        repo.dir.join(".graft/ws/w-claude/src/ratelimit.rs"),
+        b"pub fn allow() -> bool { true }\n",
+    )
+    .unwrap();
+    let sub_claude = run_with_roots(&["submit", "w-claude", "-m", "add rate limiter"], "claude");
+    assert_eq!(sub_claude["outcome"], "landed");
+    let blame_claude = run_with_roots(&["blame", "--why", "src/ratelimit.rs:1"], "claude");
+    assert_eq!(blame_claude["harness"], "claude-code");
+    assert_eq!(blame_claude["model"], "claude-opus-4-6");
+    assert_eq!(blame_claude["cited_rules"], serde_json::json!(["R77"]));
+
+    // 3. Codex automatic discovery
+    let codex_day = codex_dir.join("2026").join("12").join("13");
+    fs::create_dir_all(&codex_day).unwrap();
+    let codex_lines = [
+        serde_json::json!({
+            "type": "session_meta",
+            "timestamp": "2026-12-13T01:20:00Z",
+            "payload": {"id": "codex-thread-1", "cwd": repo_str}
+        }),
+        serde_json::json!({
+            "type": "turn_context",
+            "timestamp": "2026-12-13T01:20:01Z",
+            "payload": {"model": "gpt-5.3-codex", "cwd": repo_str}
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": "2026-12-13T01:20:02Z",
+            "payload": {"role": "user", "content": [{"type": "input_text", "text": "Add health endpoint [R99]"}]}
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": "2026-12-13T01:20:05Z",
+            "payload": {"type": "function_call", "name": "write_file", "arguments": serde_json::json!({"path": "src/health.rs"}).to_string()}
+        }),
+    ];
+    fs::write(
+        codex_day.join("rollout-codex-1.jsonl"),
+        codex_lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    run_with_roots(&["spawn", "w-codex"], "codex");
+    fs::write(
+        repo.dir.join(".graft/ws/w-codex/src/health.rs"),
+        b"pub fn healthy() -> bool { true }\n",
+    )
+    .unwrap();
+    let sub_codex = run_with_roots(&["submit", "w-codex", "-m", "add health check"], "codex");
+    assert_eq!(sub_codex["outcome"], "landed");
+    let blame_codex = run_with_roots(&["blame", "--why", "src/health.rs:1"], "codex");
+    assert_eq!(blame_codex["harness"], "codex");
+    assert_eq!(blame_codex["model"], "gpt-5.3-codex");
+    assert_eq!(blame_codex["cited_rules"], serde_json::json!(["R99"]));
+
+    // Git fsck must pass cleanly with all SessionTrace blobs reachable via `refs/graft/traces`!
+    run_git(&repo.dir, &["fsck", "--strict"]);
+    let _ = fs::remove_dir_all(&harness_root);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Historical Backfill & Non-Blocking Pre-Trace History
+// ---------------------------------------------------------------------------
+
+#[test]
+fn session_trace_backfill_matches_history_without_blocking_legacy() {
+    let repo = TempRepo::new("trace-backfill");
+    repo.write("legacy.txt", b"old code before transcripts\n");
+    repo.commit("legacy untraced commit");
+
+    // Pre-graft commit whose touched file + timestamp match a local Codex session.
+    repo.write("src/legacy_feat.rs", b"pub fn feat() -> bool { true }\n");
+    let feat_oid = repo.commit("historical feature commit");
+    let commit_secs: u64 = run_git(&repo.dir, &["log", "-1", "--format=%ct", &feat_oid])
+        .parse()
+        .unwrap();
+    let ts_iso = graft::trace::format_iso8601_ms(commit_secs * 1000);
+
+    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let codex_dir = std::env::temp_dir().join(format!(
+        "graft-e2e-backfill-codex-{}-{id}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&codex_dir).unwrap();
+    let repo_str = fs::canonicalize(&repo.dir).unwrap().to_string_lossy().into_owned();
+    let codex_lines = [
+        serde_json::json!({
+            "type": "session_meta",
+            "timestamp": ts_iso,
+            "payload": {"id": "hist-codex-1", "cwd": repo_str}
+        }),
+        serde_json::json!({
+            "type": "turn_context",
+            "timestamp": ts_iso,
+            "payload": {"model": "gpt-5.3-codex", "cwd": repo_str}
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": ts_iso,
+            "payload": {"role": "user", "content": [{"type": "input_text", "text": "Build historical feature [R8]"}]}
+        }),
+        serde_json::json!({
+            "type": "response_item",
+            "timestamp": ts_iso,
+            "payload": {"type": "function_call", "name": "write_file", "arguments": "{\"path\":\"src/legacy_feat.rs\"}"}
+        }),
+    ];
+    fs::write(
+        codex_dir.join("rollout-hist.jsonl"),
+        codex_lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_graft");
+    let run_cli = |args: &[&str]| -> serde_json::Value {
+        let mut c = Command::new(bin);
+        c.arg("--repo").arg(&repo.dir).arg("--json").args(args);
+        clear_harness_env(&mut c);
+        c.env("GRAFT_CODEX_DIR", &codex_dir);
+        let out = c.output().expect("spawn graft");
+        assert!(
+            out.status.success(),
+            "graft {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid json")
+    };
+
+    run_cli(&["init"]);
+    let bf = run_cli(&["trace", "backfill"]);
+    assert_eq!(bf["matched"], 1);
+    assert_eq!(bf["unmatched"], 1);
+    assert_eq!(bf["matches"][0]["commit"], feat_oid);
+
+    // SHA history was NOT rewritten, yet `blame --why` works for the backfilled commit!
+    assert_eq!(run_git(&repo.dir, &["rev-parse", "HEAD"]), feat_oid);
+    let blame_hist = run_cli(&["blame", "--why", "src/legacy_feat.rs:1"]);
+    assert_eq!(blame_hist["origin"], "backfilled");
+    assert_eq!(blame_hist["harness"], "codex");
+    assert_eq!(blame_hist["cited_rules"], serde_json::json!(["R8"]));
+
+    // Pre-cutoff unmatched commit does NOT block `trace verify`!
+    let verify = run_cli(&["trace", "verify"]);
+    assert_eq!(verify["ok"], true);
+    assert_eq!(verify["violations"], 0);
+
+    run_git(&repo.dir, &["fsck", "--strict"]);
+    let _ = fs::remove_dir_all(&codex_dir);
 }
